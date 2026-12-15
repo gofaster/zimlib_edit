@@ -238,6 +238,15 @@ class ParsingTest(unittest.TestCase):
             [('image/svg+xml; charset=utf-8; profile="http://x/1=2;3"', 557),
              ("image/webp", 10), ("text/html;raw=true", 4)])
 
+    def test_hostile_counters(self):
+        self.assertEqual(ze.parse_counter("text/html=" + "9" * 5000), [])
+        start = time.monotonic()
+        self.assertEqual(ze.parse_counter("a/b" + ';c="d"' * 10000), [])
+        self.assertEqual(ze.parse_counter("a/b;c=d" + ";a/b;c=d" * 8000), [])
+        self.assertLess(time.monotonic() - start, 10)
+        with self.assertRaises(ze.ZimError):
+            ze.parse_counter("x" * (ze.MAX_COUNTER + 1))
+
     def test_wide_text(self):
         self.assertEqual(ze.pad("\u65e5\u672c\u8a9e", 8), "\u65e5\u672c\u8a9e  ")
         self.assertEqual(ze.clip("\u65e5\u672c\u8a9e", 5), "\u65e5...")
@@ -283,11 +292,62 @@ class LibraryTest(Base):
 
     def test_invalid_files(self):
         for raw in (b"", b"<library>", b"<other/>",
-                    b'<?xml version="1.0" encoding="latin-1"?><library/>'):
+                    b'<?xml version="1.0" encoding="latin-1"?><library/>',
+                    b'<?xml version="1.0" encoding="gbk"?><library/>',
+                    b'<?xml version="1.0" encoding="bogus"?><library/>',
+                    "<library/>".encode("utf-16"),
+                    "<library/>".encode("utf-16-le")):
             with open(self.xml, "wb") as f:
                 f.write(raw)
             self.run_app()
             self.assertEqual((self.code, self.read()), (2, raw))
+
+    def test_ascii_library_becomes_utf8(self):
+        raw = b"<?xml version='1.0' encoding='US-ASCII'?>\n<library/>\n"
+        with open(self.xml, "wb") as f:
+            f.write(raw)
+        lib = ze.Library(self.xml)
+        lib.add({"id": "a", "path": "a.zim", "title": "Ma\u00eetre"})
+        lib.save(lib.backup_path())
+        self.assertIn(b"encoding='UTF-8'", self.read())
+        self.assertEqual(ze.Library(self.xml).books[0].get("title"),
+                         "Ma\u00eetre")
+
+    def save_with_chown(self, chown, **kw):
+        """Save as if the file belonged to another user and group."""
+        before = self.write_library({"id": "a", "path": "a.zim"})
+        lib = ze.Library(self.xml)
+        lib.remove(lib.books[0])
+        real = os.stat
+
+        def other_owner(path, *a, **k):
+            info = real(path, *a, **k)
+            if str(path).endswith(".tmp"):
+                info = mock.Mock(st_uid=info.st_uid + 1, st_gid=info.st_gid + 1)
+            return info
+
+        with (mock.patch.object(ze.os, "stat", other_owner),
+              mock.patch.object(ze.os, "chown", side_effect=chown) as calls):
+            try:
+                return lib.save(lib.backup_path(), **kw), calls.call_args_list
+            except ze.GroupError:
+                self.assertEqual((self.read(), self.backups()), (before, []))
+                self.assertFalse([f for f in os.listdir(self.tmp)
+                                  if f.endswith(".tmp")])
+                raise
+
+    def test_group_is_kept_without_permission_for_owner(self):
+        warning, calls = self.save_with_chown([PermissionError, None])
+        self.assertIn("group was kept", warning)
+        self.assertEqual(calls[1].args[1:], (-1, os.stat(self.xml).st_gid))
+
+    def test_losing_the_group_needs_consent(self):
+        with self.assertRaises(ze.GroupError):
+            self.save_with_chown(PermissionError)
+
+    def test_losing_the_group_with_consent(self):
+        warning, _ = self.save_with_chown(PermissionError, change_group=True)
+        self.assertIn("owner and group changed", warning)
 
     def test_save_through_symlink_keeps_mode(self):
         self.write_library({"id": "a", "path": "a.zim"})
@@ -325,6 +385,67 @@ class ScanTest(Base):
         self.assertEqual([(b.get("id"), p) for b, p in s.moved], [(uid(3), moved)])
         self.assertEqual([b.get("id") for b in s.missing], [uid(4)])
         self.assertEqual(len(s.duplicates), 1)
+
+    def test_replaced_file(self):
+        """The old edition was renamed and a new one took its name."""
+        new = self.zim("wiki.zim", uid=uid(2))
+        self.write_library({"id": uid(1), "path": new, "title": "Wiki"})
+        lib = ze.Library(self.xml)
+        s = ze.Status(lib, ze.scan(self.zims)[0])
+        self.assertEqual((s.new, s.moved, s.duplicates), ([new], [], []))
+        self.assertEqual([b.get("id") for b in s.missing], [uid(1)])
+
+        old = self.zim("wiki_old.zim", uid=uid(1))
+        s = ze.Status(lib, ze.scan(self.zims)[0])
+        self.assertEqual((s.new, s.missing, s.duplicates), ([new], [], []))
+        self.assertEqual([p for _, p in s.moved], [old])
+
+        self.run_app("q")
+        self.assertIn("2 ZIM file(s)", self.printed)
+        self.assertNotIn("removed from library", self.printed)
+        self.run_app("3", "a", "<enter>", "1", "a", "<enter>", "q", "s",
+                     "<enter>")
+        self.assertEqual({(b.get("id"), b.get("path"))
+                          for b in ze.Library(self.xml).books},
+                         {(uid(1), old), (uid(2), new)})
+        self.assertIn("No ZIM files", self.printed)
+
+    def test_entry_without_path_can_be_linked(self):
+        path = self.zim("a.zim", uid=uid(1))
+        self.write_library({"id": uid(1), "url": "http://example.org/a.zim"})
+        self.run_app("3", "a", "<enter>", "q", "s", "<enter>")
+        self.assertEqual(self.code, 0)
+        book, = ze.Library(self.xml).books
+        self.assertEqual((book.get("path"), book.get("url")),
+                         (path, "http://example.org/a.zim"))
+
+    def test_folder_vanishing_during_scan(self):
+        self.zim("a.zim")
+        self.zim("gone/b.zim")
+        real = os.stat
+
+        def flaky(path, *a, **k):
+            if str(path).endswith("gone"):
+                raise FileNotFoundError(2, "No such file or directory", path)
+            return real(path, *a, **k)
+
+        with mock.patch.object(ze.os, "stat", flaky):
+            files, problems = ze.scan(self.zims)
+        self.assertEqual(len(files), 1)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("gone", problems[0])
+
+    def test_unencodable_path(self):
+        """A lone surrogate fails like any letter does in a legacy locale."""
+        self.write_library({"id": uid(1), "path": "/x/a.zim"})
+        app = ze.App(mock.Mock(), ze.Library(self.xml), self.zims)
+        app.lib.books[0].set("path", "/x/\ud800.zim")
+        self.assertEqual(len(app.status().unknown), 1)
+        self.assertEqual(list(app.find_problems().values()),
+                         ["file cannot be accessed"])
+        app.lib._snapshot()
+        app.orphan_report()
+        self.assertIn("Cannot read", app.refresh(app.lib.books[0]))
 
     @unittest.skipIf(os.geteuid() == 0, "root ignores permissions")
     def test_unreadable_is_not_missing(self):
@@ -571,6 +692,22 @@ class MenuTest(Base):
         self.run_app("4", "p", "a", "d", "y", "q", "q", "s", "<enter>")
         self.assertEqual([b.get("title") for b in ze.Library(self.xml).books],
                          ["Kept"])
+
+    def test_group_warning_screen(self):
+        real = ze.Library.save
+
+        def save(lib, backup, change_group=False):
+            if not change_group:
+                raise ze.GroupError("no")
+            return real(lib, backup)
+
+        with mock.patch.object(ze.Library, "save", save):
+            out = self.run_app("2", "a", "<enter>", "6", "y", "n", "q", "d")
+            self.assertIn("will lose access", out)
+            self.assertEqual((self.code, self.read()), (0, self.before))
+            self.run_app("2", "a", "<enter>", "6", "y", "y", "<enter>", "q")
+        self.assertEqual(self.code, 0)
+        self.assertNotIn(b"Gone", self.read())
 
     def test_field_validation(self):
         out = self.run_app(

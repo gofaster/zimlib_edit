@@ -67,8 +67,8 @@ class Zim:
         self.path = path
         try:
             self._f = open(path, "rb")
-        except OSError as e:
-            raise ZimError(e.strerror or str(e)) from e
+        except (OSError, ValueError) as e:  # ValueError: unencodable name
+            raise ZimError(getattr(e, "strerror", None) or str(e)) from e
         try:
             self._read_header()
         except BaseException:
@@ -254,12 +254,18 @@ class Zim:
         return articles, media
 
 
+# Unquoted values must not contain quotes: if they could, a quoted value would
+# match in two ways and hostile input could make matching take forever.
 COUNTER_ITEM = re.compile(
-    r'(?:^|;)\s*([\w.+-]+/[^;=]+(?:;[^;=]+=(?:"[^"]*"|[^;=]+))*)=(\d+)(?=;|$)')
+    r'(?:^|;)\s*([\w.+-]+/[^;=]+(?:;[^;=]+=(?:"[^"]*"|[^;="]+))*)'
+    r'=([0-9]{1,18})(?=;|$)')
+MAX_COUNTER = 1 << 16
 
 
 def parse_counter(text):
     """Parse 'image/png=5;text/html=3'. MIME parameters may contain = and ;"""
+    if len(text) > MAX_COUNTER:
+        raise ZimError("Counter metadata is unreasonably large")
     return [(m, int(n)) for m, n in COUNTER_ITEM.findall(text)]
 
 
@@ -311,6 +317,10 @@ def read_book(path):
 
 class LibraryError(Exception):
     pass
+
+
+class GroupError(LibraryError):
+    """Saving would change the file's group."""
 
 
 def is_below(path, folder):
@@ -377,6 +387,9 @@ class Library:
                 if self.raw.startswith(b"</", span[1]):
                     span[1] = self.raw.index(b">", span[1]) + 1
 
+        if b"\0" in self.raw[:4] or self.raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            raise LibraryError(f"{self.path}: unsupported encoding UTF-16; "
+                               "convert the file to UTF-8 first")
         parser = expat.ParserCreate()
         parser.XmlDeclHandler = declaration
         parser.StartElementHandler = start
@@ -387,12 +400,20 @@ class Library:
             self.root = ET.fromstring(self.raw, ET.XMLParser(target=builder))
         except (expat.ExpatError, ET.ParseError) as e:
             raise LibraryError(f"{self.path} is not valid XML: {e}") from e
-        if (encoding or "utf-8").lower() not in ("utf-8", "utf8", "us-ascii"):
+        except (LookupError, ValueError) as e:  # raised for exotic encodings
+            raise LibraryError(f"{self.path}: unsupported encoding "
+                               f"{encoding}: {e}") from e
+        encoding = (encoding or "utf-8").lower()
+        if encoding not in ("utf-8", "utf8", "us-ascii", "ascii"):
             raise LibraryError(f"{self.path}: unsupported encoding {encoding}")
         if self.root.tag != "library":
             raise LibraryError(f"{self.path} is not a kiwix library "
                                f"(root element is <{self.root.tag}>)")
         self.prolog, self.epilog = self.raw[:span[0]], self.raw[span[1]:]
+        if "ascii" in encoding:  # we write UTF-8, so say so
+            self.prolog = re.sub(
+                rb"""(<\?xml[^>]*?encoding\s*=\s*["'])[^"']+""", rb"\1UTF-8",
+                self.prolog, count=1)
 
     def _snapshot(self):
         self._original = [(b, dict(b.attrib)) for b in self.books]
@@ -497,8 +518,12 @@ class Library:
             path, n = f"{base}-{n}.bak", n + 1
         return path
 
-    def save(self, backup):
-        """Back up the original to `backup`, then replace it atomically."""
+    def save(self, backup, change_group=False):
+        """Back up the original to `backup`, then replace it atomically.
+
+        Raises GroupError, with nothing written, if the file's group cannot be
+        kept and change_group is not set. Returns a warning or None.
+        """
         try:
             data = self.serialize()
         except (ET.ParseError, UnicodeError) as e:
@@ -514,15 +539,6 @@ class Library:
             raise LibraryError("the library file was changed by something else "
                                "since it was loaded; not overwriting it")
         mode = stat.S_IMODE(info.st_mode) if info else 0o644
-        if on_disk is not None:
-            try:
-                with open(backup, "xb") as f:
-                    f.write(on_disk)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.chmod(backup, mode)
-            except OSError as e:
-                raise LibraryError(f"backup failed, nothing saved: {e}") from e
         tmp, warning = None, None
         try:
             fd, tmp = tempfile.mkstemp(dir=os.path.dirname(self.target),
@@ -532,13 +548,10 @@ class Library:
                 f.flush()
                 os.fsync(f.fileno())
             if info:
-                made = os.stat(tmp)
-                if (made.st_uid, made.st_gid) != (info.st_uid, info.st_gid):
-                    try:
-                        os.chown(tmp, info.st_uid, info.st_gid)
-                    except OSError:
-                        warning = "could not keep the file's owner/group"
+                warning = self._keep_owner(tmp, info, change_group)
             os.chmod(tmp, mode)
+            if on_disk is not None:
+                self._write_backup(backup, on_disk, mode)
             os.replace(tmp, self.target)
             tmp = None
         except OSError as e:
@@ -549,6 +562,38 @@ class Library:
         self.raw = data
         self._snapshot()
         return warning
+
+    @staticmethod
+    def _keep_owner(path, info, change_group):
+        """Give path the owner and group in info, as far as permitted."""
+        made = os.stat(path)
+        if (made.st_uid, made.st_gid) == (info.st_uid, info.st_gid):
+            return None
+        try:
+            os.chown(path, info.st_uid, info.st_gid)
+            return None
+        except OSError:
+            pass
+        # Only root can change the owner, but members can set the group.
+        try:
+            if made.st_gid != info.st_gid:
+                os.chown(path, -1, info.st_gid)
+        except OSError as e:
+            if not change_group:
+                raise GroupError("the file's group cannot be kept") from e
+            return "the file's owner and group changed"
+        return "the file's owner changed to you (its group was kept)"
+
+    @staticmethod
+    def _write_backup(path, data, mode):
+        try:
+            with open(path, "xb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(path, mode)
+        except OSError as e:
+            raise LibraryError(f"backup failed, nothing saved: {e}") from e
 
 
 def set_attr(book, key, value):
@@ -569,6 +614,14 @@ def set_attr(book, key, value):
 # Directory scan
 # --------------------------------------------------------------------------
 
+def real_path(path):
+    """os.path.realpath for names the system's encoding may not allow."""
+    try:
+        return os.path.realpath(path)
+    except ValueError:
+        return path
+
+
 def file_state(path):
     """'ok', 'missing' or 'unknown' (e.g. permission denied)."""
     unknown = False
@@ -578,7 +631,7 @@ def file_state(path):
             return "ok"
         except (FileNotFoundError, NotADirectoryError):
             pass
-        except OSError:
+        except (OSError, ValueError):  # ValueError: unencodable name
             unknown = True
     return "unknown" if unknown else "missing"
 
@@ -609,7 +662,12 @@ def scan(top):
         problems.append(f"{e.filename}: {e.strerror}")
 
     for folder, dirs, files in os.walk(top, followlinks=True, onerror=on_error):
-        info = os.stat(folder)
+        try:
+            info = os.stat(folder)
+        except OSError as e:  # it disappeared just now
+            on_error(e)
+            dirs.clear()
+            continue
         if (info.st_dev, info.st_ino) in seen_dirs:
             dirs.clear()
             continue
@@ -645,27 +703,36 @@ class Status:
     def __init__(self, library, files):
         self.new, self.moved, self.missing = [], [], []
         self.duplicates, self.unknown = [], []
-        known, gone = set(), []
+        self.replaced = []  # subset of gone: another ZIM is at that path
+        ids = {real_path(path): zim_id for path, zim_id in files.items()}
+        listed, gone, pathless = set(), [], []
         for book in library.books:
             if not book.get("path"):
-                continue  # remote entry
+                pathless.append(book)  # remote entry
+                continue
             path = library.resolve(book.get("path"))
-            known.add(os.path.realpath(path))
             state = file_state(path)
             if state == "missing":
                 gone.append(book)
-            elif state == "unknown":
+                continue
+            if state == "unknown":
                 self.unknown.append(book)
-        relocated, new_ids = set(), {}
+            real, book_id = real_path(path), book.get("id")
+            if book_id and ids.get(real, book_id) != book_id:
+                gone.append(book)
+                self.replaced.append(book)
+            else:
+                listed.add(real)
+        relocated, new_ids = set(), set()
         for path, zim_id in files.items():
-            if os.path.realpath(path) in known:
+            if real_path(path) in listed:
                 continue
             book = library.by_id(zim_id)
             if book is None and zim_id not in new_ids:
-                new_ids[zim_id] = path
+                new_ids.add(zim_id)
                 self.new.append(path)
             elif (book is not None and zim_id not in relocated
-                  and any(book is g for g in gone)):
+                  and any(book is b for b in gone + pathless)):
                 relocated.add(zim_id)
                 self.moved.append((book, path))
             else:
@@ -1002,7 +1069,7 @@ class App:
         self.zim_dir = os.path.abspath(zim_dir)
         self.note = ""
         self.checked = {}  # local path -> check_zim() result, for browsing
-        self.dropped = set()  # local paths that saved changes took out
+        self.dropped = {}  # real path -> (local path, id) of earlier entries
         self.rescan()
 
     def rescan(self):
@@ -1090,8 +1157,8 @@ class App:
             self.note = f"Added {added} entries (not saved yet)."
 
     def in_zim_dir(self, book):
-        return is_below(os.path.realpath(self.lib.resolve(book.get("path"))),
-                        os.path.realpath(self.zim_dir))
+        return is_below(real_path(self.lib.resolve(book.get("path"))),
+                        real_path(self.zim_dir))
 
     def remove_missing(self):
         status = self.status()
@@ -1099,7 +1166,7 @@ class App:
         if not missing:
             self.note = "No missing entries."
             return
-        header = ["Entries whose file does not exist:"]
+        header = ["Entries whose ZIM file is gone:"]
         local = [b for b in self.lib.books if b.get("path")]
         suspicious = not self.files or status.gone_count == len(local)
         if suspicious:
@@ -1110,6 +1177,8 @@ class App:
         chosen = self.ui.choose(
             "remove missing", header,
             [label(b) + ("" if self.in_zim_dir(b) else "  [outside ZIM dir]")
+             + ("  [a different ZIM is at this path]"
+                if any(b is r for r in status.replaced) else "")
              for b in missing], "remove",
             [self.describe_path(b) for b in missing])
         if not chosen:
@@ -1136,9 +1205,10 @@ class App:
             self.note = "No moved entries."
             return
         chosen = self.ui.choose(
-            "fix moved", ["Entries whose file was found at a new path:"],
+            "fix moved", ["Entries whose ZIM file was found at another path:"],
             [label(b) for b, _ in moved], "update",
-            [f"{b.get('path')} -> {self.lib.to_stored(p)}" for b, p in moved])
+            [f"{b.get('path', '(no path)')} -> {self.lib.to_stored(p)}"
+             for b, p in moved])
         for i in chosen:
             book, path = moved[i]
             set_attr(book, "path", self.lib.to_stored(path))
@@ -1356,11 +1426,22 @@ class App:
     def write(self, backup):
         before = self.lib.saved_books
         try:
-            warning = self.lib.save(backup)
+            try:
+                warning = self.lib.save(backup)
+            except GroupError:
+                if not self.ui.confirm("file access", [
+                        f"You are not allowed to keep the group of "
+                        f"{self.lib.target}.", "",
+                        "If kiwix-serve reads the file through that group, it "
+                        "will lose access to it. Nothing was written yet.", "",
+                        "Save anyway?"], "save anyway"):
+                    self.note = "Not saved. Changes are still pending."
+                    return False
+                warning = self.lib.save(backup, change_group=True)
         except LibraryError as e:
             self.ui.message("NOT SAVED", [f"Not saved: {e}"])
             return False
-        self.dropped |= self.local_paths(before)
+        self.dropped |= self.listed_files(before)
         lines = [f"Saved {self.lib.target}"]
         if backup:
             lines.append(f"Original backed up to {backup}")
@@ -1379,8 +1460,11 @@ class App:
         else:
             self.note = "Not saved. Changes are still pending."
 
-    def local_paths(self, books):
-        return {self.lib.resolve(b["path"]) for b in books if b.get("path")}
+    def listed_files(self, books):
+        """Return {real path: (local path, id)} for entries."""
+        paths = [(self.lib.resolve(b["path"]), b.get("id"))
+                 for b in books if b.get("path")]
+        return {real_path(path): (path, zim_id) for path, zim_id in paths}
 
     def orphan_report(self):
         """Lines listing ZIM files (full paths) that library.xml lacks.
@@ -1388,13 +1472,22 @@ class App:
         Goes by the file as it is on disk, not by discarded changes.
         """
         files, problems = scan(self.zim_dir)  # the folder may have changed
-        listed = {os.path.realpath(p)
-                  for p in self.local_paths(self.lib.saved_books)}
-        dropped = {os.path.realpath(p): p for p in self.dropped
-                   if os.path.isfile(p)}
-        orphans = {os.path.realpath(p): p for p in files}
-        orphans = {real: path for real, path in (dropped | orphans).items()
-                   if real not in listed}
+        # A file only counts as listed if the entry describes that very ZIM.
+        listed = {(real_path(self.lib.resolve(b["path"])), b.get("id"))
+                  for b in self.lib.saved_books if b.get("path")}
+        listed_paths = {path for path, _ in listed}
+        orphans, dropped = {}, set()
+        for path, zim_id in files.items():
+            real = real_path(path)
+            if (real, zim_id) not in listed:
+                orphans[real] = path
+                if self.dropped.get(real, ("", None))[1] == zim_id:
+                    dropped.add(real)
+        for real, (path, _) in self.dropped.items():  # also outside zim_dir
+            if (real not in listed_paths and real not in orphans
+                    and os.path.isfile(path)):
+                orphans[real] = path
+                dropped.add(real)
         if not orphans:
             lines = [f"No ZIM files below {self.zim_dir} are missing from "
                      "the library."]

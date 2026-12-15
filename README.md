@@ -8,9 +8,9 @@ ZIM files. Needs Python 3.14 or newer and nothing else (no kiwix-tools).
 You are asked for any path you leave out. `ZIM_DIR` is searched recursively.
 
 - **Add new**: ZIM files that are not in the library.
-- **Remove missing**: entries whose file no longer exists. ZIM files themselves
-  are never touched.
-- **Fix moved**: entries whose file turned up at another path.
+- **Remove missing**: entries whose ZIM is gone, including when a different ZIM
+  (such as a newer edition) now has its file name. ZIM files are never touched.
+- **Fix moved**: entries whose ZIM turned up at another path, or that had no path.
 - **Browse**: filter, edit, refresh from the ZIM file, or remove entries. Press
   `s` to cycle the sorting: library order, title A-Z, title Z-A, newest first,
   oldest first. This only affects the display, not the file. Entries with a
